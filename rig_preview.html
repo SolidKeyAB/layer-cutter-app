@@ -18,7 +18,7 @@
 <div id="hud">loading…</div>
 <script>
 const qs=new URLSearchParams(location.search);
-const SRC=qs.get('src')||'../.nexum-shared/rig_payload_3_.json';
+const SRC=qs.get('src')||'rig_payload.json';
 const cv=document.getElementById('cv'), ctx=cv.getContext('2d'), hud=document.getElementById('hud');
 let rig=null, imgs={}, moverPhase={}, t0=0;
 function fit(){ const dpr=window.devicePixelRatio||1;
