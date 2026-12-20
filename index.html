@@ -973,12 +973,13 @@ function skinFillRGB(ownMask, holeMasks){
 // has alpha, is re-editable + undoable, and never touches the mover's own pixels.
 function layerBackfill(l){ if(!l.backfill){ const c=document.createElement('canvas'); c.width=S.iw; c.height=S.ih;
     l.backfill=c; l.bfctx=c.getContext('2d',{willReadFrequently:true}); } return l.backfill; }
-function buildCut(l){
-  if(l._cut!==undefined && l._cut!==null) return l._cut;
+// THE composite of one layer, full source-canvas size: source × mask, holes punched / skin-filled, 🩹 backfill
+// drawn whole. Preview, export, the app payload and the isolated preview all use this, so they cannot diverge.
+function compositeLayer(l){
   const W=S.iw,H=S.ih,sd=S.srcData.data; const md=l.mctx.getImageData(0,0,W,H).data;
   let any=false; for(let p=3;p<md.length;p+=4){ if(md[p]>8){ any=true; break; } }
-  if(!any){ l._cut=null; return null; }
-  const {skin:skinMasks, clear:clearMasks}=splitHoles(punchKids(l));   // skin-filled holes vs see-through holes
+  if(!any) return null;
+  const {skin:skinMasks, clear:clearMasks}=splitHoles(holeKids(l));   // skin-filled holes vs see-through holes
   const skin=skinFillRGB(md, skinMasks);   // skin to pour into the skin-filled holes (null when none)
   const c=document.createElement('canvas'); c.width=W; c.height=H; const cx=c.getContext('2d');
   const out=cx.createImageData(W,H); const od=out.data;
@@ -994,12 +995,22 @@ function buildCut(l){
   // BEYOND the figure mask (rebuilt belt under where the arm swings away), drawImage them whole so
   // the base GROWS to include the healed footprint, not just the pixels already inside md.
   if(l.backfill) cx.drawImage(l.backfill,0,0);
-  l._cut=c; return c;
+  return c;
 }
+function buildCut(l){ if(l._cut==null) l._cut=compositeLayer(l); return l._cut; }   // cached for the live canvas
+// a layer's composite cropped to its visible pixels (healed footprint included) → {canvas, box} or null
+function croppedComposite(l){ const c=compositeLayer(l); if(!c) return null;
+  const box=bboxOf(c.getContext('2d').getImageData(0,0,S.iw,S.ih)); if(!box) return null;
+  const oc=document.createElement('canvas'); oc.width=box.w; oc.height=box.h;
+  oc.getContext('2d').drawImage(c,-box.x,-box.y); return {canvas:oc, box, full:c}; }
 function layerById(id){ return S.layers.find(x=>x.id===id) || null; }
 // a layer's own swing angle at the current preview time
-function swingAngle(l){ if(!l.pivot) return 0;
-  const amp=(l.swingDeg??10)*Math.PI/180, spd=l.speed??1; return amp*Math.sin(S.previewT*2.2*spd+(l._phase||0)); }
+// a layer's OWN swing, as the preview plays it and every export writes it: no 🎯 joint → no swing of its own
+function ownSwingDeg(l){ return l.pivot ? (l.swingDeg??10) : 0; }
+function ownSpeed(l){ return l.speed??1; }
+// idle phase (radians) so sibling movers don't swing in lockstep — the lib's OGPuppetPart.phase, same formula
+function moverPhase(l){ return S.layers.filter(k=>k.role==='mover').indexOf(l)*1.3; }
+function swingAngle(l){ return ownSwingDeg(l)*Math.PI/180*Math.sin(S.previewT*2.2*ownSpeed(l)+moverPhase(l)); }
 // apply ONE layer's own transform (tuck + swing about its pivot) to the current ctx
 function applyLayerXform(l){ ctx.translate(l.tuckX||0, l.tuckY||0);
   if(l.pivot){ const a=swingAngle(l); ctx.translate(l.pivot.x,l.pivot.y); ctx.rotate(a); ctx.translate(-l.pivot.x,-l.pivot.y); } }
@@ -1032,7 +1043,6 @@ function setPreview(on){
   S.preview=on; const btn=document.getElementById('preview');
   if(on){ if(!S.img){ toast('Load + cut some parts first'); S.preview=false; return; }
     S.layers.forEach(l=>{ l._cut=null; });
-    S.layers.filter(l=>l.role==='mover').forEach((l,i)=>{ l._phase=i*1.3; });
     if(btn){ btn.classList.add('on'); btn.textContent='■ Stop preview'; }
     previewStart=0; const loop=(ts)=>{ if(!S.preview) return; if(!previewStart) previewStart=ts;
       S.previewT=(ts-previewStart)/1000; draw(); previewRAF=requestAnimationFrame(loop); };
@@ -1593,14 +1603,26 @@ document.getElementById('feather').onclick=feather;
 /* ---------- pointer handling (draw + pinch/pan) ---------- */
 function evPos(e){ const r=cv.getBoundingClientRect(); return {x:e.clientX-r.left, y:e.clientY-r.top}; }
 let drawing=false, lastImg=null;
+// A one-finger action is a transaction until it's clear it isn't a pinch: when a 2nd finger lands, whatever the
+// 1st finger already did (wand fill, brush dab, patch stamp, pose drag, moved 🎯 joint) is rolled back — two fingers = zoom.
+function beginGesture(){ const l=activeLayer();
+  S.gesture={ undoLen:S.undo.length, redo:S.redo.slice(), layer:l, pivot:l&&l.pivot?{...l.pivot}:null }; }
+function rollbackGesture(){ const g=S.gesture; S.gesture=null; if(!g) return;
+  const undone=S.undo.length>g.undoLen;
+  while(S.undo.length>g.undoLen) restoreFrom(S.undo, S.redo, 'undo');
+  S.redo.splice(0, S.redo.length, ...g.redo);            // the rolled-back stroke never existed — no redo of it
+  if(g.layer && JSON.stringify(g.layer.pivot||null)!==JSON.stringify(g.pivot)){ g.layer.pivot=g.pivot; }
+  S.lasso=null; S.boxDrag=null; S.faceDrag=null; S.warpDrag=null; clearPatTarget();
+  if(undone) toast('Pinch — zoom only, the stroke was undone'); }
 
 cv.addEventListener('pointerdown', e=>{ if(!S.img)return; cv.setPointerCapture(e.pointerId);
   S.pointers.set(e.pointerId, evPos(e));
+  if(S.pointers.size===1) beginGesture();
   // ── hint-box draw mode (Smart Cut) ──────────────────────────────────────────
   if(S.scHintDrawing && S.pointers.size===1){
     const ip=s2i(evPos(e).x,evPos(e).y);
     S.scHintDrag={x0:ip.x,y0:ip.y,x1:ip.x,y1:ip.y}; drawing=true; return; }
-  if(S.pointers.size===2){ drawing=false; S.lasso=null; const pts=[...S.pointers.values()];
+  if(S.pointers.size===2){ drawing=false; rollbackGesture(); const pts=[...S.pointers.values()];
     S.pinch={ d:Math.hypot(pts[0].x-pts[1].x,pts[0].y-pts[1].y),
       mid:{x:(pts[0].x+pts[1].x)/2,y:(pts[0].y+pts[1].y)/2}, zoom:S.view.zoom, vx:S.view.x, vy:S.view.y }; return; }
   if(S.preview) return;                 // preview is play-only; single-finger does nothing
@@ -1743,7 +1765,7 @@ document.getElementById('cloneSample').onclick=()=>{ const b=document.getElement
   S.cloneSampling=!S.cloneSampling; b.classList.toggle('on',S.cloneSampling);
   toast(S.cloneSampling?'Tap a clean patch of belt/coat to copy from':'Sampling off'); };
 function setCloneMode(m){ S.cloneMode=m; S.cloneSampling=false; S.boxCapturing=false; S.boxDrag=null;
-  if(S.patTargetCtx){ S.patTargetCtx.clearRect(0,0,S.iw,S.ih); S.patPainted=false; }
+  clearPatTarget();
   document.getElementById('modeBox').classList.toggle('on', m==='box');
   document.getElementById('modeBrush').classList.toggle('on', m==='brush');
   document.getElementById('modePattern').classList.toggle('on', m==='pattern');
@@ -1761,7 +1783,8 @@ document.getElementById('modePattern').onclick=()=>setCloneMode('pattern');
 document.getElementById('patPick').onclick=()=>{ const pp=document.getElementById('patPick');
   S.cloneMode='pattern'; S.clonePatch=null; S.boxCapturing=true; S.boxDrag=null; pp.classList.add('on');
   toast('Drag a box over the pattern/texture you want to sample'); draw(); };
-document.getElementById('patClear').onclick=()=>{ if(S.patTargetCtx){ S.patTargetCtx.clearRect(0,0,S.iw,S.ih); S.patPainted=false; draw(); } toast('Painted area cleared'); };
+function clearPatTarget(){ if(S.patTargetCtx){ S.patTargetCtx.clearRect(0,0,S.iw,S.ih); S.patPainted=false; } }
+document.getElementById('patClear').onclick=()=>{ clearPatTarget(); draw(); toast('Painted area cleared'); };
 document.getElementById('boxGrab').onclick=()=>{ const gb=document.getElementById('boxGrab');
   S.cloneMode='box'; S.clonePatch=null; S.boxCapturing=true; S.boxDrag=null; gb.classList.add('on');
   toast('Drag a rectangle over a clean bit of belt/coat to copy it'); draw(); };
@@ -1783,30 +1806,23 @@ function bboxOf(data){ const W=S.iw,H=S.ih,d=data.data; let minx=W,miny=H,maxx=-
   for(let y=0;y<H;y++)for(let x=0;x<W;x++){ if(d[(y*W+x)*4+3]>8){ if(x<minx)minx=x; if(x>maxx)maxx=x; if(y<miny)miny=y; if(y>maxy)maxy=y; } }
   if(maxx<0)return null; return {x:minx,y:miny,w:maxx-minx+1,h:maxy-miny+1}; }
 
+// Why an export can't be built (null = fine). Checked up front so nothing is silently dropped or overwritten.
+function exportProblem(){
+  const used=S.layers.filter(l=>bboxOf(l.mctx.getImageData(0,0,S.iw,S.ih)));
+  if(!used.some(l=>l.role==='base')) return 'No base layer — mark the still body as Base before exporting';
+  const seen=new Map();
+  for(const l of used){ const n=sanitize(l.name);
+    if(seen.has(n)) return 'Two layers export as "'+n+'" ('+seen.get(n)+' and '+l.name+') — rename one';
+    seen.set(n, l.name); }
+  return null; }
+
 /* ---------- build PNG + rig for all layers ---------- */
 async function buildExport(){
   const W=S.iw,H=S.ih, sd=S.srcData.data;
-  // unparented punch-movers are cut out of the base (limbs off the torso)
-  const baseKnockKids=S.layers.filter(l=>l.role==='mover'&&l.punch&&l.parent==null);
   const files=[]; const rig={ rig:'custom', v:2, imageW:W, imageH:H, note:'from KMPMedia Layer Cutter', layers:{} };
   const parts=[];   // collected for the OGPuppet export (union-framed, drop-in for the lib primitive)
   for(const l of S.layers){
-    const md=l.mctx.getImageData(0,0,W,H); const box=bboxOf(md); if(!box)continue;
-    const kids=punchKids(l).concat(l.role==='base'?baseKnockKids:[]);   // pieces cut OUT of this layer (eye out of head, limbs off torso)
-    const {skin:skinMasks, clear:clearMasks}=splitHoles(kids);
-    const skin=skinFillRGB(md.data, skinMasks);   // skin-fill the non-see-through holes
-    const bf=l.backfill ? l.bfctx.getImageData(0,0,W,H).data : null;   // 🩹 clone/auto-heal pixels bake into the export
-    const oc=document.createElement('canvas'); oc.width=box.w; oc.height=box.h; const octx=oc.getContext('2d');
-    const out=octx.createImageData(box.w,box.h); const od=out.data; const mdd=md.data;
-    for(let y=0;y<box.h;y++)for(let x=0;x<box.w;x++){ const sx=box.x+x, sy=box.y+y; const sp=sy*W+sx, si=sp*4; const oi=(y*box.w+x)*4;
-      let hfClear=1; for(const kd of clearMasks){ hfClear*= (1 - kd[si+3]/255); }   // see-through holes punch the alpha
-      if(skin){ let hfSkin=1; for(const kd of skinMasks){ hfSkin*= (1 - kd[si+3]/255); } const t=1-hfSkin;
-        od[oi]=sd[si]*(1-t)+skin[sp*3]*t; od[oi+1]=sd[si+1]*(1-t)+skin[sp*3+1]*t; od[oi+2]=sd[si+2]*(1-t)+skin[sp*3+2]*t;
-        od[oi+3]=Math.round(sd[si+3]*(mdd[si+3]/255)*hfClear); }
-      else { od[oi]=sd[si]; od[oi+1]=sd[si+1]; od[oi+2]=sd[si+2]; od[oi+3]=Math.round(sd[si+3]*(mdd[si+3]/255)*hfClear); }
-      if(bf){ const bt=bf[si+3]/255; if(bt){ od[oi]=od[oi]*(1-bt)+bf[si]*bt; od[oi+1]=od[oi+1]*(1-bt)+bf[si+1]*bt; od[oi+2]=od[oi+2]*(1-bt)+bf[si+2]*bt; } }
-    }
-    octx.putImageData(out,0,0);
+    const cc=croppedComposite(l); if(!cc) continue; const {canvas:oc, box}=cc;   // exactly what the preview draws
     const blob=await new Promise(res=>oc.toBlob(res,'image/png'));
     const buf=new Uint8Array(await blob.arrayBuffer());
     const fname=sanitize(l.name)+'.png';
@@ -1819,7 +1835,7 @@ async function buildExport(){
       pivX:f3((pv.x-box.x)/box.w), pivY:f3((pv.y-box.y)/box.h),
       ...(par?{parent:sanitize(par.name)}:{}) };
     parts.push({ name:sanitize(l.name), box, oc, role:l.role,
-      swingDeg:+l.swingDeg||0, speed:+l.speed||1, tuckX:l.tuckX||0, tuckY:l.tuckY||0, pv });
+      swingDeg:ownSwingDeg(l), speed:ownSpeed(l), phase:moverPhase(l), tuckX:l.tuckX||0, tuckY:l.tuckY||0, pv });
   }
   const exprs=collectExpressions(W,H); if(Object.keys(exprs).length) rig.expressions=exprs;
   const jsonStr=JSON.stringify(rig,null,2);
@@ -1833,7 +1849,7 @@ async function buildExport(){
    reframing. Pivots/tuck are re-based from source pixels to fractions of that shared frame. ---------- */
 async function addPuppetFiles(files, parts){
   if(!parts.length) return;
-  const base=parts.find(p=>p.role==='base'); if(!base) return;   // OGPuppet needs a still base
+  const base=parts.find(p=>p.role==='base');   // present: exportProblem() refuses an export without one
   let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
   for(const p of parts){ const b=p.box;
     if(b.x<minx)minx=b.x; if(b.y<miny)miny=b.y; if(b.x+b.w>maxx)maxx=b.x+b.w; if(b.y+b.h>maxy)maxy=b.y+b.h; }
@@ -1850,8 +1866,9 @@ async function addPuppetFiles(files, parts){
     files.push({name:'puppet/'+p.name+'.png', data:new Uint8Array(await blob.arrayBuffer())});
     if(p.role==='base') continue;   // the base is the still backdrop, not a mover
     const part={ res:p.name, pivotX:f3((p.pv.x-minx)/UW), pivotY:f3((p.pv.y-miny)/UH) };
-    if(p.swingDeg) part.swingDeg=p.swingDeg;
+    part.swingDeg=f3(p.swingDeg);                 // always explicit: no joint → 0, never the lib's default
     if(p.speed!==1) part.speed=f3(p.speed);
+    if(p.phase) part.phase=f3(p.phase);
     if(p.tuckX) part.tuckX=f3(p.tuckX/UW);
     if(p.tuckY) part.tuckY=f3(p.tuckY/UH);
     if(p.name==='head') part.head=true;
@@ -1861,6 +1878,7 @@ async function addPuppetFiles(files, parts){
 }
 
 document.getElementById('export').onclick=async()=>{ if(!S.img){toast('Load an image first');return;}
+  const bad=exportProblem(); if(bad){ toast('⚠ '+bad); return; }
   toast('Building zip…'); const {files,jsonStr}=await buildExport();
   const zip=zipStore(files); const blob=new Blob([zip],{type:'application/zip'});
   const zipName=charSlug()+'_layers.zip';
@@ -1869,51 +1887,34 @@ document.getElementById('export').onclick=async()=>{ if(!S.img){toast('Load an i
   document.getElementById('json').value=jsonStr; toast('Exported '+zipName); };
 
 document.getElementById('showJson').onclick=async()=>{ const ta=document.getElementById('json');
-  if(ta.style.display==='none'){ const {jsonStr}=await buildExport(); ta.value=jsonStr; ta.style.display='block'; }
+  if(ta.style.display==='none'){ const bad=exportProblem(); if(bad){ toast('⚠ '+bad); return; }
+    const {jsonStr}=await buildExport(); ta.value=jsonStr; ta.style.display='block'; }
   else ta.style.display='none'; };
 
 /* ---------- host payload: an OGCutoutRig + the layer images, for the app host to bake ----------
    The library's OGStageLayer rotates about the layer CENTRE, so each mover frame is drawn full-canvas
    with its JOINT shifted to the centre — then the bake rotates about centre (= the joint) and offsets
    x/y by (pivot − 0.5) to seat it. Base is full-canvas with the mover shapes punched out. */
-function fullCanvasDataURL(maskData, offsetX, offsetY, holes, bfData){
-  const W=S.iw,H=S.ih, sd=S.srcData.data, md=maskData.data;
-  const {skin:skinMasks, clear:clearMasks}=holes||{skin:[],clear:[]};
-  const skin=skinFillRGB(md, skinMasks);   // pour skin into the skin-filled holes; see-through holes stay transparent (video behind)
-  const oc=document.createElement('canvas'); oc.width=W; oc.height=H; const octx=oc.getContext('2d');
-  const out=octx.createImageData(W,H); const od=out.data;
-  for(let dy=0;dy<H;dy++)for(let dx=0;dx<W;dx++){
-    const sx=dx-offsetX, sy=dy-offsetY; if(sx<0||sy<0||sx>=W||sy>=H) continue;
-    const sp=sy*W+sx, si=sp*4; if(!md[si+3]) continue;
-    let hfClear=1; for(const mv of clearMasks) hfClear*=(1-mv[si+3]/255);
-    const oi=(dy*W+dx)*4;
-    if(skin){ let hfSkin=1; for(const mv of skinMasks) hfSkin*=(1-mv[si+3]/255); const t=1-hfSkin;
-      od[oi]=sd[si]*(1-t)+skin[sp*3]*t; od[oi+1]=sd[si+1]*(1-t)+skin[sp*3+1]*t; od[oi+2]=sd[si+2]*(1-t)+skin[sp*3+2]*t;
-      od[oi+3]=Math.round(sd[si+3]*(md[si+3]/255)*hfClear); }
-    else { od[oi]=sd[si]; od[oi+1]=sd[si+1]; od[oi+2]=sd[si+2]; od[oi+3]=Math.round(sd[si+3]*(md[si+3]/255)*hfClear); }
-    if(bfData){ const bt=bfData[si+3]/255; if(bt){ od[oi]=od[oi]*(1-bt)+bfData[si]*bt; od[oi+1]=od[oi+1]*(1-bt)+bfData[si+1]*bt; od[oi+2]=od[oi+2]*(1-bt)+bfData[si+2]*bt; } }
-  }
-  octx.putImageData(out,0,0); return oc.toDataURL('image/png');
+function fullCanvasDataURL(composite, offsetX, offsetY){
+  const oc=document.createElement('canvas'); oc.width=S.iw; oc.height=S.ih;
+  oc.getContext('2d').drawImage(composite, offsetX, offsetY); return oc.toDataURL('image/png');
 }
 async function buildHostPayload(){
   if(!S.srcData) return null; const W=S.iw,H=S.ih;
-  const baseKnockKids=S.layers.filter(l=>l.role==='mover' && l.punch && l.parent==null && bboxOf(l.mctx.getImageData(0,0,W,H)));
   const images={}, rigLayers=[];
-  for(const l of S.layers){ const md=l.mctx.getImageData(0,0,W,H); const box=bboxOf(md); if(!box) continue;
+  for(const l of S.layers){ const cc=croppedComposite(l); if(!cc) continue; const {box, full}=cc;   // exactly what the preview draws
     const name=sanitize(l.name);
-    const bfData=l.backfill ? l.bfctx.getImageData(0,0,W,H).data : null;   // 🩹 clone/auto-heal pixels bake into the host payload
-    const kids=punchKids(l).concat(l.role==='base'?baseKnockKids:[]);   // child pieces cut OUT of this layer (+ limbs off the base)
     if(l.role==='base'){
-      images[name]=fullCanvasDataURL(md, 0, 0, splitHoles(kids), bfData);
+      images[name]=fullCanvasDataURL(full, 0, 0);
       rigLayers.push({ id:name, resource:name, role:'base', pivotX:0.5, pivotY:0.5 });
     } else {
       const pv=l.pivot || {x:box.x+box.w/2, y:box.y+box.h/2};
       const offX=Math.round(W/2 - pv.x), offY=Math.round(H/2 - pv.y);
-      images[name]=fullCanvasDataURL(md, offX, offY, kids.length?splitHoles(kids):null, bfData);
+      images[name]=fullCanvasDataURL(full, offX, offY);
       const par=(l.parent!=null)?layerById(l.parent):null;
       const ml={ id:name, resource:name, role:'mover',
         pivotX:+(pv.x/W).toFixed(4), pivotY:+(pv.y/H).toFixed(4),
-        swingDeg:(l.swingDeg??10), speed:+(l.speed??1).toFixed(2),
+        swingDeg:ownSwingDeg(l), speed:+ownSpeed(l).toFixed(2),
         offsetX:+((l.tuckX||0)/W).toFixed(4), offsetY:+((l.tuckY||0)/H).toFixed(4) };
       if(par) ml.parent=sanitize(par.name);   // this part SWINGS WITH its parent (compose parent's motion first, then this one's)
       rigLayers.push(ml);
@@ -1925,6 +1926,7 @@ async function buildHostPayload(){
 }
 // Deliver to the app host if one is attached (Android WebView bridge / RN / iframe), else save the payload file.
 async function sendToHost(){ if(!S.img){toast('Load an image first');return;}
+  const bad=exportProblem(); if(bad){ toast('⚠ '+bad); return; }
   toast('Packing layers…'); const str=JSON.stringify(await buildHostPayload());
   if(window.AppHost && window.AppHost.receivePayload){ window.AppHost.receivePayload(str); toast('Sent to app ✓'); return; }
   if(window.ReactNativeWebView && window.ReactNativeWebView.postMessage){ window.ReactNativeWebView.postMessage(str); toast('Sent to app ✓'); return; }
@@ -1936,13 +1938,7 @@ document.getElementById('toApp').onclick=sendToHost;
 
 /* preview active layer isolated */
 document.getElementById('previewBtn').onclick=async()=>{ const l=activeLayer(); if(!l)return;
-  const W=S.iw,H=S.ih, sd=S.srcData.data; const md=l.mctx.getImageData(0,0,W,H); const box=bboxOf(md);
-  if(!box){toast('This layer is empty');return;}
-  const oc=document.createElement('canvas'); oc.width=box.w; oc.height=box.h; const octx=oc.getContext('2d');
-  const out=octx.createImageData(box.w,box.h); const od=out.data; const mdd=md.data;
-  for(let y=0;y<box.h;y++)for(let x=0;x<box.w;x++){ const sx=box.x+x, sy=box.y+y; const si=(sy*W+sx)*4; const oi=(y*box.w+x)*4;
-    od[oi]=sd[si]; od[oi+1]=sd[si+1]; od[oi+2]=sd[si+2]; od[oi+3]=Math.round(sd[si+3]*mdd[si+3]/255); }
-  octx.putImageData(out,0,0);
+  const cc=croppedComposite(l); if(!cc){toast('This layer is empty');return;} const oc=cc.canvas;   // as it exports
   const w=window.open('','_blank'); if(!w){toast('Allow pop-ups to preview');return;}
   w.document.write(`<title>cutout preview</title><body style="margin:0;background:repeating-conic-gradient(#ccc 0 25%,#fff 0 50%) 50%/24px 24px;display:grid;place-items:center;height:100vh"><img src="${oc.toDataURL()}" style="max-width:96vw;max-height:96vh;image-rendering:auto"></body>`);
 };
