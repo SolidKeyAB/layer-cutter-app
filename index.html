@@ -1814,6 +1814,9 @@ function exportProblem(){
   for(const l of used){ const n=sanitize(l.name);
     if(seen.has(n)) return 'Two layers export as "'+n+'" ('+seen.get(n)+' and '+l.name+') — rename one';
     seen.set(n, l.name); }
+  for(const l of used){ const par=(l.role==='mover' && l.parent!=null)?layerById(l.parent):null;
+    if(par && par.role!=='base' && !used.includes(par))
+      return l.name+' swings with '+par.name+', which has nothing cut — cut '+par.name+' or set '+l.name+' to swing on its own'; }
   return null; }
 
 /* ---------- build PNG + rig for all layers ---------- */
@@ -1835,7 +1838,8 @@ async function buildExport(){
       pivX:f3((pv.x-box.x)/box.w), pivY:f3((pv.y-box.y)/box.h),
       ...(par?{parent:sanitize(par.name)}:{}) };
     parts.push({ name:sanitize(l.name), box, oc, role:l.role,
-      swingDeg:ownSwingDeg(l), speed:ownSpeed(l), phase:moverPhase(l), tuckX:l.tuckX||0, tuckY:l.tuckY||0, pv });
+      swingDeg:ownSwingDeg(l), speed:ownSpeed(l), phase:moverPhase(l), tuckX:l.tuckX||0, tuckY:l.tuckY||0, pv,
+      parent:(par && par.role!=='base')?sanitize(par.name):null });   // riding the base = no parent in the lib
   }
   const exprs=collectExpressions(W,H); if(Object.keys(exprs).length) rig.expressions=exprs;
   const jsonStr=JSON.stringify(rig,null,2);
@@ -1872,6 +1876,7 @@ async function addPuppetFiles(files, parts){
     if(p.tuckX) part.tuckX=f3(p.tuckX/UW);
     if(p.tuckY) part.tuckY=f3(p.tuckY/UH);
     if(p.name==='head') part.head=true;
+    if(p.parent) part.parent=p.parent;           // OGPuppetPart.parent: moves with that part, then its own swing
     spec.parts.push(part);
   }
   files.push({name:'puppet.json', data:new TextEncoder().encode(JSON.stringify(spec,null,2))});
